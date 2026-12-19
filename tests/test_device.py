@@ -16,8 +16,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 import websockets
 
-from sn2.data_model import InformationData
+from sn2.data_model import BatteryData, DeviceType, InformationData
 from sn2.device import (
+    BatteryUpdate,
     ConnectionStatus,
     Device,
     DeviceInitializationError,
@@ -167,6 +168,24 @@ class TestDevice:
             if isinstance(call[0][0], ConnectionStatus) and not call[0][0].connected
         ]
         assert len(disconnect_calls) > 0
+
+    async def test_connection_failure_logged_once(
+        self, device: Device, mock_websocket: AsyncMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Test that repeated reconnect failures only log one warning."""
+        mock_websocket.side_effect = ConnectionError("Connection error")
+
+        with patch("sn2.device.asyncio.sleep", new=AsyncMock()) as mock_sleep:
+            # Let the reconnect loop run three times, then stop it
+            mock_sleep.side_effect = [None, None, asyncio.CancelledError()]
+            await device.connect()
+            assert device._ws_task is not None
+            await device._ws_task
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "Lost connection" in warnings[0].getMessage()
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)
 
     async def test_information_message_processing(self, device: Device, mock_websocket: AsyncMock) -> None:
         """Test processing of information message from device."""
@@ -589,6 +608,71 @@ class TestDevice:
         # ack should not trigger callbacks
         await device.disconnect()
 
+    async def test_wls01_message_processing(self, device: Device, mock_websocket: AsyncMock) -> None:
+        """Test processing of the messages a WLS-01 water leak sensor sends on connect."""
+        messages = [
+            json.dumps({"type": "state", "value": "-1.00", "source": -1}),
+            json.dumps(
+                {
+                    "type": "settings",
+                    "value": {
+                        "name": "WLS-01",
+                        "disable_physical_button": 0,
+                        "disable_433": 0,
+                        "disable_led": 0,
+                        "diy_mode": 0,
+                        "siren_broadcast": 0,
+                        "siren_quiet": 0,
+                        "siren_timeout": 8,
+                        "notification_water_on": 1,
+                        "notification_water_off": 1,
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "battery_data",
+                    "value": {"ps": 2, "v": 2.9839999675750732, "bp": 96.7999725341797, "bpr": 100, "bi": 1},
+                }
+            ),
+            json.dumps({"type": "groups", "value": []}),
+            json.dumps(
+                {
+                    "type": "scenario_state",
+                    "value": {"double": None, "triple": None, "transmitter_on": None, "transmitter_off": None},
+                }
+            ),
+        ]
+        mock_ws = mock_websocket.return_value.mock_ws
+        mock_ws.recv = AsyncMock(side_effect=[*messages, websockets.exceptions.ConnectionClosed(None, None)])
+
+        with patch("sn2.device._LOGGER.error") as mock_error:
+            await device.connect()
+            await asyncio.sleep(0.15)
+            await device.disconnect()
+
+        # groups and scenario_state are ignored without logging errors
+        mock_error.assert_not_called()
+
+        events = [call.args[0] for call in self.on_update_mock.call_args_list]
+        state_changes = [e for e in events if isinstance(e, StateChange)]
+        assert state_changes[0].state == -1.0
+
+        battery_updates = [e for e in events if isinstance(e, BatteryUpdate)]
+        assert len(battery_updates) == 1
+        assert battery_updates[0].battery == BatteryData(
+            battery_level=96.7999725341797,
+            voltage=2.9839999675750732,
+            power_source=2,
+            battery_level_raw=100,
+            battery_installed=1,
+        )
+
+        settings_updates = [e for e in events if isinstance(e, SettingsUpdate)]
+        siren = next(s for s in settings_updates[0].settings if s.name == "Siren")
+        assert isinstance(siren, OnOffSetting)
+        assert siren.is_enabled()
+
     async def test_process_message_unknown_type(self, device: Device, mock_websocket: AsyncMock) -> None:
         """Test processing unknown message type."""
         unknown_message = json.dumps({"type": "unknown_type", "value": "test"})
@@ -723,6 +807,44 @@ async def test_is_device_supported_incompatible_version() -> None:
 
 
 @pytest.mark.asyncio
+async def test_is_device_supported_water_leak_sensor() -> None:
+    """Test that the WLS-01 water leak sensor is supported."""
+    supported, msg = Device.is_device_supported("WLS-01", "2.1.3")
+    assert supported
+    assert msg == ""
+
+
+@pytest.mark.parametrize(
+    ("model", "device_type"),
+    [
+        ("WBR-01", DeviceType.SWITCH),
+        ("WPR-01", DeviceType.PLUG),
+        ("WPO-01", DeviceType.PLUG),
+        ("WBD-01", DeviceType.LIGHT),
+        ("WPD-01", DeviceType.LIGHT),
+        ("WLS-01", DeviceType.WATER_LEAK_SENSOR),
+        ("XYZ-99", DeviceType.UNKNOWN),
+    ],
+)
+def test_information_data_device_type(model: str, device_type: DeviceType) -> None:
+    """Test that the device type is derived from the hardware model."""
+    info = InformationData.from_device_dict({"lcu": "id", "hwm": model, "n": "name"})
+    assert info.device_type is device_type
+
+
+@pytest.mark.parametrize(("power_source", "external_power"), [(1, False), (2, True), (None, None), (7, None)])
+def test_battery_data_external_power(power_source: int | None, *, external_power: bool | None) -> None:
+    """Test mapping of the power source to external power."""
+    assert BatteryData.from_device_dict({"ps": power_source}).external_power is external_power
+
+
+async def test_battery_data_missing_fields() -> None:
+    """Test BatteryData with missing fields."""
+    assert BatteryData.from_device_dict({}) == BatteryData(
+        battery_level=None, voltage=None, power_source=None, battery_level_raw=None, battery_installed=None
+    )
+
+
 async def test_is_device_supported_valid() -> None:
     """Test is_device_supported with valid device."""
     supported, msg = Device.is_device_supported("WBD-01", "1.0.0")

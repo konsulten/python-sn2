@@ -11,6 +11,7 @@ Supported Devices
 - Switches: WBR-01
 - Plugs: WPR-01, WPO-01
 - Lights: WBD-01, WPD-01
+- Water leak sensors: WLS-01
 
 Key Features
 ------------
