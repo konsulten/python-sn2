@@ -22,8 +22,9 @@ from .constants import (
     LIGHT_MODELS,
     PLUG_MODELS,
     SWITCH_MODELS,
+    WATER_LEAK_SENSOR_MODELS,
 )
-from .data_model import InformationData, Settings
+from .data_model import BatteryData, InformationData, Settings
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +64,17 @@ class StateChange:
     """
 
     state: float
+
+
+@dataclass
+class BatteryUpdate:
+    """Battery data event, sent by battery backed devices such as WLS-01."""
+
+    battery: BatteryData
+
+
+# Message types the device sends that are not (yet) used by this library.
+IGNORED_MESSAGE_TYPES = frozenset({"groups", "scenario_state", "schedules"})
 
 
 class Setting:
@@ -159,7 +171,7 @@ class SettingsUpdate:
     settings: list[Setting]
 
 
-UpdateEvent = ConnectionStatus | InformationUpdate | SettingsUpdate | StateChange
+UpdateEvent = BatteryUpdate | ConnectionStatus | InformationUpdate | SettingsUpdate | StateChange
 
 
 def _is_version_compatible(version: str | None, min_version: str) -> bool:
@@ -224,6 +236,7 @@ class Device:
             and model not in LIGHT_MODELS
             and model not in PLUG_MODELS
             and model not in IN_WALL_MODELS
+            and model not in WATER_LEAK_SENSOR_MODELS
         ):
             return False, f"Unsupported model: {model}"
 
@@ -256,6 +269,7 @@ class Device:
         self._ws_task: asyncio.Task[None] | None = None
         self._connection_ready = asyncio.Event()
         self._send_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+        self._connection_lost_logged = False
         self._version = initial_info_data.sw_version
         self.info_data = initial_info_data
         self.settings = initial_settings
@@ -411,6 +425,9 @@ class Device:
             try:
                 async with websockets.connect(uri) as websocket:
                     self._websocket = websocket
+                    if self._connection_lost_logged:
+                        _LOGGER.info("Reconnected to %s", self.host)
+                        self._connection_lost_logged = False
                     await self._emit(ConnectionStatus(connected=True))
 
                     # Queue login message to be sent by send loop
@@ -437,10 +454,15 @@ class Device:
 
             except asyncio.CancelledError:
                 break
-            except BaseException:
+            except Exception as err:  # noqa: BLE001 - keep reconnecting on any error
                 # Set device as unavailable when connection attempt fails
                 await self._emit(ConnectionStatus(connected=False))
-                _LOGGER.exception("Lost connection to: %s", self.host)
+                # Log once per outage, retries are only logged at debug level
+                if not self._connection_lost_logged:
+                    _LOGGER.warning("Lost connection to %s: %r", self.host, err)
+                    self._connection_lost_logged = True
+                else:
+                    _LOGGER.debug("Reconnect to %s failed", self.host, exc_info=True)
             finally:
                 # Clear connection ready flag
                 self._connection_ready.clear()
@@ -508,8 +530,12 @@ class Device:
                     settings = data.get("value")
                     settings = Settings.from_device_dict(settings)
                     await self._emit(SettingsUpdate(settings=await self._parse_settings(settings)))
+                case "battery_data":
+                    await self._emit(BatteryUpdate(BatteryData.from_device_dict(data.get("value") or {})))
                 case "ack":
                     _LOGGER.debug("Ack received?")
+                case ignored if ignored in IGNORED_MESSAGE_TYPES:
+                    _LOGGER.debug("Ignoring %s message", ignored)
                 case unknown:
                     _LOGGER.error("unknown data received %s", unknown)
 
@@ -644,6 +670,16 @@ class Device:
                     off_value=1,
                     on_value=0,
                     current=settings.diy_mode,
+                )
+            )
+        if settings.siren_quiet is not None:
+            settings_list.append(
+                OnOffSetting(
+                    param_key="siren_quiet",
+                    name="Siren",
+                    off_value=1,
+                    on_value=0,
+                    current=settings.siren_quiet,
                 )
             )
         return settings_list
